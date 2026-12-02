@@ -1,0 +1,81 @@
+# 评审结论判定规则
+# 子技能根据 findings 的 severity_tier 与 verdict 数量，判定合并建议与行动计划分桶。
+# 供 red-line-check 渲染 conclusion 与 action-plan 区块。
+
+# 严重程度档（finding 的 severity_tier 字段）。前 4 档是「问题」级别，后 2 档是「标注」类型（非问题，不影响合并）。
+severity_tiers:
+  red-line:
+    label: "🔴 红线"
+    desc: "必须修复，阻断合并"
+    report_emoji: "🔴"
+    is_problem: true
+  suggestion:
+    label: "🟡 建议"
+    desc: "一般问题，建议修复"
+    report_emoji: "🟡"
+    is_problem: true
+  optimization:
+    label: "💡 优化"
+    desc: "可选优化，不阻断"
+    report_emoji: "💡"
+    is_problem: true
+  nit:
+    label: "🟢 nit"
+    desc: "非阻塞小改，风格/偏好类"
+    report_emoji: "🟢"
+    is_problem: true
+
+# 标注类型（非问题，不计入 findings 总数，不影响合并）
+annotation_types:
+  learning:
+    label: "📚 learning"
+    desc: "教育性注释，分享背景/原理，无需改动"
+    report_emoji: "📚"
+  praise:
+    label: "🎉 praise"
+    desc: "表扬优秀实践，鼓励保持"
+    report_emoji: "🎉"
+
+# 合并建议判定（按顺序匹配，首个命中生效）
+# 仅 is_problem=true 的 findings 参与判定；annotation（learning/praise）不影响合并。
+merge_verdict:
+  - id: block
+    condition: "存在 verdict=CONFIRMED 且 severity_tier=red-line 的 finding"
+    merge_suggestion: "不建议合并"
+    one_line_template: "发现 {{count}} 条确认红线问题，必须修复后重新评审"
+    action: "必须修复全部 CONFIRMED 红线问题后重新评审"
+
+  - id: fix-before-merge
+    condition: "无 CONFIRMED 红线，但存在 red-line PLAUSIBLE 或 suggestion 问题"
+    merge_suggestion: "修复后合并"
+    one_line_template: "无确认红线，存在 {{count}} 条待修复问题，修复后可合并"
+    action: "修复一般问题与疑似红线后可合并"
+
+  - id: merge
+    condition: "仅 optimization/nit 项或无 problem findings"
+    merge_suggestion: "可合并"
+    one_line_template: "仅 {{count}} 条可选优化/nit，可合并"
+    action: "优化/nit 项可后续迭代处理"
+
+# 总评星级映射（基于问题数与维度表现）
+overall_rating:
+  five_star: "⭐⭐⭐⭐⭐ 优秀"      # 无红线，suggestion ≤ 2，优点多
+  four_star: "⭐⭐⭐⭐ 良好"        # 无红线，suggestion 3~5
+  three_star: "⭐⭐⭐ 合格"         # 无红线，suggestion > 5 或有 PLAUSIBLE 红线
+  two_star: "⭐⭐ 需改进"          # 有 CONFIRMED 红线 1~2 条
+  one_star: "⭐ 不合格"            # 有 CONFIRMED 红线 ≥ 3 条
+
+# 行动计划分桶规则
+action_plan:
+  immediate:
+    label: "立即执行（合并前）"
+    from_tiers: [red-line, suggestion]
+    template: "修复 {{file}}:{{line}} - {{summary}}"
+  short_term:
+    label: "短期计划（合并后 1 周内）"
+    from_tiers: [optimization]
+    extra: ["补充核心逻辑单元测试", "完整功能测试（边界/异常场景）"]
+  long_term:
+    label: "长期计划（后续迭代）"
+    from_tiers: [nit]
+    items: ["抽取通用组件", "E2E 测试覆盖", "性能监控埋点", "i18n 国际化支持"]

@@ -1,0 +1,12 @@
+# 评审产物（本地生成，不提交）
+.code-review/
+
+# macOS / 编辑器
+.DS_Store
+.idea/
+.vscode/
+
+# 覆盖率 / 缓存
+coverage/
+.cache/
+*.log

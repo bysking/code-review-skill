@@ -1,0 +1,68 @@
+# 红线规则来源注册表
+# code-review-skill 只做红线扫描（/red-line-check），本文件声明红线规则来源。
+#
+# 设计原则：极致效率。只加载「本项目实际用得上」的红线，不加载通用建议项。
+#   - 只加载 🔴 红线（🟡 建议项不参与扫描，避免上下文浪费）
+#   - 技术栈单选题：react / vue 二选一，不双载
+#   - 规则文件按 stack_rules 精确加载，未列出的文件不进上下文
+#
+# 快速路径：优先读 config/rule-index.md 的对应技术栈章节（一行一条，约 44 行），
+# 而不是逐个读完整规则文件（react 栈 1144 行）。只有需要看完整措辞/示例时才回源文件。
+# rule-index 由 scripts/build-rule-index.mjs 生成，规则改动后重跑该脚本。
+
+# 红线维度定义
+dimensions:
+  - id: red-line
+    name: 红线规范
+    focus: 各规则文件中的 🔴 条目 + spec-skill red-lines（已安装时叠加）
+    default_severity: red-line
+
+# 技术栈 -> 规则文件（按项目检测结果选一组，互斥）
+#
+# 检测顺序（命中即停，全程零文件读取，只用采集器产物）：
+#   1. review-packet 已给出 stack（由 files[].language + 扩展名判定）→ 直接用
+#   2. 未启用 packet 时：看 changes.json 的 files[].language 分布
+#      - 有 java/go/python/... 且有 ts/js → fullstack
+#      - 有 java/go/python/... → backend
+#      - 有 .vue → vue；有 .tsx/.jsx → react；纯 .ts/.js → frontend
+#   3. 判断不出 → unknown（只加载 red-line.md，不猜框架规则）
+# 注意：不需要读 package.json。依赖字段属于「读取纪律」禁读范围，且 language 已够判栈。
+stack_rules:
+  react:
+    - review-rules/red-line.md
+    - review-rules/frontend.md
+    - review-rules/react.md
+    - review-rules/team-conventions.md
+  vue:
+    - review-rules/red-line.md
+    - review-rules/frontend.md
+    - review-rules/vue.md
+    - review-rules/team-conventions.md
+  frontend:
+    # 前端但无法确定框架时（如纯 JS/TS 工具库、原生项目）
+    - review-rules/red-line.md
+    - review-rules/frontend.md
+    - review-rules/team-conventions.md
+  backend:
+    - review-rules/red-line.md
+    - review-rules/backend.md
+    - review-rules/backend-team-conventions.md
+  fullstack:
+    # 前后端同仓：仅当确实两部分都有变更时才加载两侧规则
+    - review-rules/red-line.md
+    - review-rules/frontend.md
+    - review-rules/backend.md
+    - review-rules/team-conventions.md
+    - review-rules/backend-team-conventions.md
+  unknown:
+    # 判断不出技术栈：只加载通用红线基线，不猜
+    - review-rules/red-line.md
+
+# 明确不加载的文件
+#
+# anti-patterns.md：APR-1~7、APR-9、APR-10 为 🟡 建议项（设计气味），不属于红线。
+# ⚠ 该文件唯一的 🔴 条目（APR-8 TOCTOU）已迁至 red-line.md 的 CR-30 统一扫描，
+#   所以在 anti-patterns.md 里已无红线，整体不加载不会漏扫。
+excluded_rules:
+  - review-rules/anti-patterns.md
+  - review-rules/severities.yaml

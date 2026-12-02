@@ -1,0 +1,50 @@
+# 维度 -> 分级与优先级映射
+# 供子技能读取，决定 finding 的 category 与 verdict 倾向。
+# default_severity: red-line（阻断级，必须修复）/ suggestion（建议级，参考）
+
+severities:
+  correctness:
+    level: red-line
+    rationale: 逻辑错误直接导致错误输出或崩溃
+    report_emoji: "🔴"
+
+  security:
+    level: red-line
+    rationale: 安全漏洞可能造成数据泄露或越权
+    report_emoji: "🔴"
+
+  red-line:
+    level: red-line
+    rationale: 命中团队红线规范，必须修复
+    report_emoji: "🔴"
+
+  error-handling:
+    level: suggestion
+    rationale: 影响健壮性，但不一定立即出错
+    report_emoji: "🟡"
+
+  performance:
+    level: suggestion
+    rationale: 影响性能上限，非阻断
+    report_emoji: "🟡"
+
+  maintainability:
+    level: suggestion
+    rationale: 影响长期可维护性，非阻断
+    report_emoji: "🟡"
+
+  testing:
+    level: suggestion
+    rationale: 测试不足降低信心，非阻断
+    report_emoji: "🟡"
+
+  a11y:
+    level: suggestion
+    rationale: 影响可访问性与合规，部分项可提为红线（如 div+onClick 充当按钮）
+    report_emoji: "🟡"
+
+# verdict 取值规则
+verdict_policy:
+  CONFIRMED: "已通过 adversarial 自检，能给出具体输入/状态 -> 错误输出的复现路径"
+  PLAUSIBLE: "疑似缺陷，未能完全复现但风险较高，需人工确认"
+  drop: "无法复现或误报，丢弃，不计入 findings"
