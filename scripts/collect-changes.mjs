@@ -124,6 +124,14 @@ function parseArgs(argv) {
     noReviewPacket: false,
     packetStack: null,
     packetBudgetTokens: null,
+    packetMaxHitsPerRule: null,
+    packetMaxHitsPerFile: null,
+    packetBatchTokens: null,
+    noPacketSplit: false,
+    excludeRules: null,
+    includeStyleFiles: false,
+    contextLines: false,
+    printPacket: false,
     help: false,
   };
 
@@ -172,6 +180,30 @@ function parseArgs(argv) {
       if (v) opts.packetBudgetTokens = Number(v);
       continue;
     }
+    if (name === '--packet-max-hits-per-rule') {
+      const v = inlineValue !== null ? inlineValue : argv[++i];
+      if (v) opts.packetMaxHitsPerRule = Number(v);
+      continue;
+    }
+    if (name === '--packet-max-hits-per-file') {
+      const v = inlineValue !== null ? inlineValue : argv[++i];
+      if (v) opts.packetMaxHitsPerFile = Number(v);
+      continue;
+    }
+    if (name === '--packet-batch-tokens') {
+      const v = inlineValue !== null ? inlineValue : argv[++i];
+      if (v) opts.packetBatchTokens = Number(v);
+      continue;
+    }
+    if (name === '--no-packet-split') { opts.noPacketSplit = true; continue; }
+    if (name === '--include-style-files') { opts.includeStyleFiles = true; continue; }
+    if (name === '--context-lines') { opts.contextLines = true; continue; }
+    if (name === '--exclude-rules') {
+      const v = inlineValue !== null ? inlineValue : argv[++i];
+      if (v) opts.excludeRules = v.split(',').map((x) => x.trim()).filter(Boolean);
+      continue;
+    }
+    if (name === '--print-packet') { opts.printPacket = true; continue; }
     if (name === '--exclude') {
       const v = inlineValue !== null ? inlineValue : argv[++i];
       if (v) opts.exclude.push(v);
@@ -245,6 +277,14 @@ const HELP = `collect-changes.mjs — code-review-skill 变更采集器
   --stack <react|vue|frontend|backend|fullstack|unknown>
                                配合 --review-packet 覆盖自动技术栈判定
   --packet-budget-tokens <n>   评审包 token 预算（默认 24000，超出时按文件价值截断）
+  --packet-max-hits-per-rule <n>  单条规则最多展示多少处命中（默认 40，防止误报刷屏）
+  --packet-max-hits-per-file <n>  单文件最多展示多少处命中（默认 30）
+  --packet-batch-tokens <n>       单个批次文件的 token 预算（默认 8000，超出即分到下一批）
+  --no-packet-split            不拆分批次，全部文件塞进 review-packet.md（默认按文件分批）
+  --exclude-rules <ids>        本次不判的红线（逗号分隔，如 RCR-12）；覆盖 config.excluded_rules
+  --include-style-files        不跳过样式表（默认跳过 .css/.scss/.less/.styl）
+  --context-lines              评审包内保留上下文行（默认只给新增行）
+  --print-packet               把评审包正文打到 stdout（默认只落盘 + 打印摘要，避免同一份内容进上下文两次）
   --stat-only                  仅输出 JSON 统计摘要
   --cwd <dir>                  目标仓库目录（默认当前目录）
   -q, --quiet                  不打印控制台摘要
@@ -483,6 +523,12 @@ function loadConfig(repoRoot, opts) {
   for (const [k, v] of Object.entries(overrides)) if (v !== null && v !== undefined) config[k] = v;
   // --all-files：清空扩展名白名单，但仍保留 include_filenames / exclude 规则
   if (opts.allFiles) config.include_extensions = [];
+  // --include-style-files：本次放行样式表（默认跳过）
+  if (opts.includeStyleFiles) config.skip_style_files = false;
+  // --exclude-rules：覆盖 config.excluded_rules（本次不判的规则）
+  if (opts.excludeRules) config.excluded_rules = opts.excludeRules;
+  // --context-lines：评审包内保留上下文行（默认只给新增行）
+  if (opts.contextLines) config.review_changed_lines_only = false;
   return config;
 }
 
@@ -578,6 +624,86 @@ function parseFileDiff(diffText) {
 
 function detectLanguage(filePath) {
   return LANG_BY_EXT[path.extname(filePath).toLowerCase()] || 'other';
+}
+
+// ─── 文档类变更：不评审，只作规划参考 ────────────────────────────────
+
+/**
+ * 文档类扩展名 / 文件名 —— **不作为评审对象**。
+ *
+ * 为什么：md / txt / rst 变更不承载可执行逻辑，红线规则（空 catch、注入、竞态、鉴权…）
+ * 对其没有判定意义。把它们塞进评审包只会稀释注意力、挤占 diff 预算，还让模型花时间
+ * 「评审」一段说明文字。但它们表达了作者意图（设计文档、接口说明、变更日志），对理解
+ * 代码变更是有用的**规划参考**。
+ *
+ * 所以：不进评审、不占 max_files、不占 diff 预算，只登记路径 + 从新增行抽标题行
+ * （零文件读取，仅复用已有的 git diff 通道，成本可忽略）。
+ */
+// 注意不含 .mdx：mdx 内可含 JSX 与真实逻辑，必须照代码评审
+const DOC_EXTENSIONS = new Set(['.md', '.markdown', '.txt', '.rst', '.adoc', '.asciidoc']);
+// 无扩展名文档的 basename 白名单（**必须整名匹配**）：
+// 旧版写成 /^(readme|...|security)(\.[a-z0-9]+)?$/i，把 security.tsx 当成文档吞掉了
+// （ant-design-pro 实测误伤 src/pages/account/settings/components/security.tsx）。
+const DOC_BASENAMES = /^(?:readme|changelog|changes|contributing|license|licence|notice|authors|code_of_conduct)(?:\.(?:md|markdown|txt|rst))?$/i;
+
+function isDocFile(filePath) {
+  const base = filePath.split('/').pop();
+  const lower = base.toLowerCase();
+  if (DOC_EXTENSIONS.has(path.extname(lower))) return true;
+  // 只有「文档名 + 文档扩展名」或纯文档名才算文档；security.tsx 这类代码文件不能命中
+  return DOC_BASENAMES.test(lower);
+}
+
+/**
+ * 抽文档「大纲」：markdown 取新增的标题行，其他文档取前几条非空新增行。
+ *
+ * 目的不是评审文档，而是给代码评审提供意图线索（这次改的是哪个章节、哪个接口说明）。
+ * 每条截断 100 字符、最多 maxLines 条，保证成本恒定。
+ */
+function collectDocOutline(entry, scope, maxLines) {
+  if (entry.status === 'deleted') return [];
+  const targetPath = entry.path || entry.old_path;
+  const pathspec = entry.old_path ? [entry.old_path, entry.path] : [targetPath];
+  let diffText;
+  try {
+    diffText = git(['diff', '-U0', '-M', '--no-color', '--no-ext-diff', ...scope.diffBase, '--', ...pathspec]);
+  } catch {
+    return [];
+  }
+  const isMarkdown = /\.(md|markdown)$/i.test(targetPath);
+  const outline = [];
+  for (const hunk of parseFileDiff(diffText).hunks) {
+    for (const line of hunk.lines) {
+      if (!line.startsWith('+')) continue;
+      const text = line.slice(1).trim();
+      if (!text) continue;
+      // markdown 只留标题（章节变化最能说明意图）；其他文档留首个实质行
+      const meaningful = isMarkdown
+        ? /^#{1,6}\s+\S/.test(text)
+        : !/^[-=+|`*_~]{3,}$/.test(text);
+      if (!meaningful) continue;
+      outline.push(text.length > 100 ? `${text.slice(0, 100)}…` : text);
+      if (outline.length >= maxLines) return outline;
+    }
+  }
+  return outline;
+}
+
+/**
+ * 样式表文件 —— **不作为评审对象**。
+ *
+ * 为什么：CSS/SCSS/LESS/Stylus 变更不承载业务逻辑，60 条红线里与样式相关的判定
+ * （VCR-8 computed 副作用、TCR-8 style scoped）都发生在 **组件文件里** 而非样式表本身。
+ * 单独评审一个 .less diff 只能产出美学意见，对「代码是否有缺陷」零贡献，
+ * 却会稀释注意力、挤占 diff 预算、拉长批次。
+ *
+ * 与文档不同，样式变更**不做任何登记**（没有可利用的意图信息，章节标题类比不成立）。
+ * Vue 单文件中 `<style>` 段仍随 .vue 文件一起评审（TCR-8 就是在那里判的）。
+ */
+const STYLE_EXTENSIONS = new Set(['.css', '.scss', '.sass', '.less', '.styl', '.stylus', '.pcss', '.postcss']);
+
+function isStyleFile(filePath) {
+  return STYLE_EXTENSIONS.has(path.extname(filePath).toLowerCase());
 }
 
 /**
@@ -805,7 +931,10 @@ const MECHANICAL_CRULES = [
   { id: 'CR-22', name: '宽松相等', re: /(?:^|[=(,!:&\s])(?:[A-Za-z_$][\w$.\[\]'"]*)\s(?:==|!=)\s(?![=])/, hint: '== / != 宽松相等：改 === / !==（注意 !x== 这类极端写法）' },
   { id: 'CR-24', name: '迭代中 mutation', re: /\.(forEach|map|filter|reduce|some|every)\s*\([\s\S]*\.(splice|push|pop|shift|unshift|sort|reverse)\s*\(/ , hint: '迭代回调内对同数组增删：会跳过/重复元素' },
   { id: 'CR-7', name: 'JSON.parse 无保护', re: /(?:^|[^s\w.])JSON\.parse\s*\(/, suppressIf: /\btry\s*\{|\bcatch\b|\btryLOG\b/, hint: 'JSON.parse 是否包 try-catch？同一行已有 try 的可放行（跨行的需人工看）' },
-  { id: 'CR-1', name: '深链取值', re: /(?<![?\w$.])[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*){3,}/, hint: '四层以上链式取值：确认中间层不会 undefined（含 ?. 的可选链放行）' },
+  // ⚠ 前导字符类必须含引号：漏掉 ' / " 会把 'app.pwa.xxx.ok' 这类 i18n key、
+  // useIntl().formatMessage({...}) 里的点分字符串当成深链取值。实测 ant-design-pro
+  // 18k 行代码命中 957 次（5.24%，占全部机械命中的 94%），加上引号后降到 2 次（0.01%）。
+  { id: 'CR-1', name: '深链取值', re: /(?<![?'"\w$.])[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*){3,}/, hint: '四层以上链式取值：确认中间层不会 undefined（含 ?. 的可选链放行；引号内的点分字符串不算）' },
   { id: 'CR-2', name: '循环边界', re: /for\s*\(\s*(?:let|var|const)?\s*[A-Za-z_$][\w$]*\s*=\s*0\s*;\s*[A-Za-z_$][\w$]*\s*<=\s*[A-Za-z_$][\w$]*\.length/, hint: '<= .length 越界：应为 <' },
   // 注入与危险 API
   { id: 'CR-4', name: 'eval', re: /(?:^|\s)(eval|new\s+Function|setTimeout\s*\(\s*'|setInterval\s*\(\s*')\s*/, hint: 'eval / new Function 处理不可信输入 = 代码注入' },
@@ -857,7 +986,31 @@ const MECHANICAL_CRULES = [
  * 这份清单由 build-rule-index 生成的全量清单减去机械表得出（脚本运行时会自检覆盖率）。
  */
 const CONTEXT_ONLY_HINT =
-  '需人工判断（无法机械预筛）：竞态/鉴权/事务边界/受控一致性/性能预算等，见下方 need_context 清单';
+  '需人工判断（无法机械预筛）：竞态/鉴权/事务边界/受控一致性/性能预算等，见下方「需人工判定的红线」清单';
+
+/** 命中展示上限：防止单条误报规则 / 单个巨型文件把评审包撑爆（超限折叠，不丢规则） */
+const HIT_LIMITS = { perRule: 40, perFile: 30 };
+
+/**
+ * 分批默认值：单批 token 上限 / 单批文件数上限。
+ *
+ * 取舍依据：批太小 → 往返多（17 批 = 34 次工具调用）；批太大 → 单批上下文与注意力都退化。
+ * 16k tokens ≈ 8 个中小文件，实测大 PR 落在 4~8 批，是本仓往返成本与判定质量的平衡点。
+ */
+const DEFAULT_BATCH_TOKENS = 16000;
+const DEFAULT_BATCH_FILES = 8;
+
+/** config 里的 packet_max_hits_per_* 覆盖 HIT_LIMITS（CLI 优先，其次配置文件） */
+function resolveHitLimits(opts, config) {
+  const pick = (cli, cfg, fallback) => {
+    const v = cli ?? config?.[cfg];
+    return Number.isFinite(v) && v > 0 ? v : fallback;
+  };
+  return {
+    perRule: pick(opts.packetMaxHitsPerRule, 'packet_max_hits_per_rule', HIT_LIMITS.perRule),
+    perFile: pick(opts.packetMaxHitsPerFile, 'packet_max_hits_per_file', HIT_LIMITS.perFile),
+  };
+}
 
 /** 对一行代码跑全部机械规则，返回命中的 rule id 列表（可多命中） */
 function matchMechanicalRules(line, lang) {
@@ -981,15 +1134,34 @@ function main() {
   const entries = parseNameStatus(nameStatusOut);
   const numstat = parseNumstat(numstatOut);
 
-  // 2) 过滤：exclude / 非业务代码 / 代码文件白名单 / include
+  // 2) 过滤：exclude / 非业务代码 / 文档（转参考材料）/ 代码文件白名单 / include
   const excluded = [];
   const included = [];
+  const docs = [];
   for (const entry of entries) {
     const targetPath = entry.path || entry.old_path;
     const hitExclude = excludeMatch(targetPath);
     if (hitExclude) { excluded.push({ path: targetPath, reason: `exclude: ${hitExclude}` }); continue; }
     const nonBusiness = businessFilter(targetPath);
     if (nonBusiness) { excluded.push({ path: targetPath, reason: nonBusiness }); continue; }
+    // 文档不是评审对象，但保留为「规划参考」：不进 max_files、不占 diff 预算
+    if (!opts.allFiles && isDocFile(targetPath)) {
+      const ns = numstat.get(entry.path) || numstat.get(entry.old_path) || {};
+      docs.push({
+        path: targetPath,
+        status: entry.status,
+        additions: ns.additions ?? 0,
+        deletions: ns.deletions ?? 0,
+        outline: [],
+      });
+      continue;
+    }
+    // 样式表不评审、不登记：纯样式变更没有红线可判，也不提供意图线索
+    // （config.skip_style_files=false 或 --all-files 时放行，交给代码白名单继续筛）
+    if (!opts.allFiles && config.skip_style_files !== false && isStyleFile(targetPath)) {
+      excluded.push({ path: targetPath, reason: '样式表（不评审）' });
+      continue;
+    }
     const notCode = codeFilter(targetPath);
     if (notCode) { excluded.push({ path: targetPath, reason: notCode }); continue; }
     if (includeMatch && !includeMatch(targetPath)) {
@@ -997,6 +1169,16 @@ function main() {
       continue;
     }
     included.push(entry);
+  }
+
+  // 2.1) 文档大纲：只抽标题行，成本恒定（每文件 ≤ doc_outline_lines 条）
+  const docOutlineLines = config.doc_outline_lines ?? 12;
+  for (const doc of docs) {
+    doc.outline = collectDocOutline(
+      { path: doc.path, old_path: null, status: doc.status },
+      scope,
+      docOutlineLines,
+    );
   }
 
   // 3) 排序 + 数量截断
@@ -1020,6 +1202,9 @@ function main() {
   // 4) 逐文件拉取 diff hunk（单独调用，避免多文件 unified diff 的路径引号解析）
   const maxTotal = config.max_total_diff_lines ?? 4000;
   let remaining = maxTotal;
+  // 「只评审变更代码」：评审侧只需要 + 行，上下文行不参与判定。
+  // 取 -U0 可把 diff 体积再降一档（大 PR 上上下文行约占 1/3），也让行号映射更干净。
+  // changes.json 是原始数据，仍按 config.diff_context 采集（供汇总脚本定位行号、人工排查）。
   const contextLines = String(config.diff_context ?? 5);
   const files = [];
   const warnings = [];
@@ -1149,9 +1334,15 @@ function main() {
       commits: commits.length,
       truncated: files.some((f) => f.truncated),
       dependency_changed: dependencyChange.has_manifest,
+      docs_reference: docs.length,
+      // 本次不判的红线 + 只判新增行开关：汇总脚本据此剔除「已排除规则」的 finding
+      excluded_rules: Array.isArray(config.excluded_rules) ? config.excluded_rules.map(String) : [],
+      changed_lines_only: config.review_changed_lines_only !== false,
     },
     commits,
     files,
+    // 文档类变更：不是评审对象，只作「变更意图」参考（路径 + 章节大纲，不进 diff 预算）
+    docs,
     // 依赖变更与 lock 同步情况（CR-29 的唯一数据来源：纯文件名判断，不读内容）
     dependency_change: dependencyChange,
     overflow: overflow.map((e) => ({ path: e.path, status: e.status, old_path: e.old_path })),
@@ -1174,7 +1365,7 @@ function main() {
     if (opts.packetBudgetTokens === null && config.packet_budget_tokens) {
       opts.packetBudgetTokens = config.packet_budget_tokens;
     }
-    packet = buildReviewPacket(payload, opts);
+    packet = buildReviewPacket(payload, opts, config);
     packetPath = path.resolve(
       GIT_CWD,
       config.packet_path && !opts.out
@@ -1184,7 +1375,36 @@ function main() {
           : path.join('.code-review', 'review-packet.md'),
     );
     fs.mkdirSync(path.dirname(packetPath), { recursive: true });
-    fs.writeFileSync(packetPath, renderReviewPacket(packet, packetPath), 'utf8');
+
+    // 批次文件：同目录下的 packets/batch-NN.md，每批独立可完成评审
+    const packetDir = path.dirname(packetPath);
+    const batchDir = path.join(packetDir, 'packets');
+    // 清掉上一轮的批次，避免模型读到过期的文件（批次数变化时尤其危险）
+    if (fs.existsSync(batchDir)) {
+      for (const f of fs.readdirSync(batchDir)) {
+        if (/^batch-\d+\.md$/.test(f)) {
+          try { fs.unlinkSync(path.join(batchDir, f)); } catch { /* 删不掉不影响主流程 */ }
+        }
+      }
+    }
+    const batchPaths = [];
+    if (packet.batches.length && packet.batches.length > 1) {
+      fs.mkdirSync(batchDir, { recursive: true });
+      const relIndex = path.relative(GIT_CWD, packetPath) || packetPath;
+      packet.batches.forEach((filesInBatch, i) => {
+        const bp = path.join(batchDir, `batch-${String(i + 1).padStart(2, '0')}.md`);
+        fs.writeFileSync(bp, renderBatch(packet, filesInBatch, i + 1, packet.batches.length, relIndex), 'utf8');
+        batchPaths.push(bp);
+      });
+    } else {
+      // 只有一批（或不分批）时不生成批次文件，索引内直接内联
+      if (packet.batches.length === 1) {
+        for (const f of packet.batches[0]) if (!packet.files.includes(f)) packet.files.push(f);
+      }
+    }
+    fs.writeFileSync(packetPath, renderReviewPacket(packet, packetPath, batchPaths), 'utf8');
+    // 让控制台摘要知道批次数
+    payload.stats.packet_batches = batchPaths.length;
   } else {
     // 明确关闭时移除旧包，避免模型读到上一轮的过期评审包
     const stale = path.resolve(GIT_CWD, config.packet_path || path.join('.code-review', 'review-packet.md'));
@@ -1193,11 +1413,14 @@ function main() {
     }
   }
 
-  if (!opts.quiet) {
+  // --print-packet 是显式的「我要看包正文」，不被 -q 压制
+  if (!opts.quiet || (opts.printPacket && packet)) {
     if (opts.listFiles) {
       process.stdout.write(`${payload.files.map((f) => f.path).join('\n')}${payload.files.length ? '\n' : ''}`);
-    } else if (opts.reviewPacket === true && packet) {
-      // 显式 --review-packet 时直接打印包正文（模型一次读完，无需再读文件）
+    } else if (opts.printPacket && packet) {
+      // 仅显式 --print-packet 时打印包正文。
+      // 旧版只要带 --review-packet 就往 stdout 打整包，而 SKILL.md 又要求「读评审包」——
+      // 同一份内容进上下文两次（大 PR 等于 2×19 万 token）。默认改为只落盘 + 打摘要。
       process.stdout.write(renderReviewPacket(packet, packetPath));
     } else if (opts.printDiff) {
       // 直接输出 unified diff（带 @@ 行号），供评审直接消费
@@ -1234,8 +1457,11 @@ function main() {
       process.exit(EXIT_OK);
     }
 
+    const docCount = (payload.docs || []).length;
     process.stderr.write(
-      `[collect-changes] 有 ${totalChanged} 个变更文件，但全部被过滤（无业务代码可评审）\n`,
+      `[collect-changes] 有 ${totalChanged} 个变更文件，但全部被过滤（无业务代码可评审）`
+      + (docCount ? `，其中 ${docCount} 个为文档类（已登记为规划参考，无需评审）` : '')
+      + '\n',
     );
     process.exit(EXIT_NO_REVIEWABLE);
   }
@@ -1303,9 +1529,14 @@ function detectStack(files, opts) {
  *   1. 命中区块永远全给（体积可控，是评审的主要线索）
  *   2. 逐文件新增行按业务价值排序加入，超 token 预算后剩余文件只登记路径不展开
  */
-function buildReviewPacket(payload, opts) {
+function buildReviewPacket(payload, opts, config = null) {
   const stack = detectStack(payload.files, opts);
+  // 分批开关：CLI --no-packet-split 优先，其次 config.packet_split（默认开启）
+  const splitEnabled = opts.noPacketSplit ? false : config?.packet_split !== false;
   const ruleFiles = PACKET_STACK_RULES[stack] || PACKET_STACK_RULES.unknown;
+  // 本次不判的红线（config.excluded_rules；不做类型层校验时含 RCR-12）
+  const excludedRules = Array.isArray(config?.excluded_rules) ? config.excluded_rules.map(String) : [];
+  const skipRule = new Set(excludedRules);
   // 默认 24000 tokens ≈ 90K 字符（中文按 3.5 字符/token 保守估）
   const budgetChars = (opts.packetBudgetTokens || 24000) * 3.5;
 
@@ -1329,6 +1560,7 @@ function buildReviewPacket(payload, opts) {
           const code = line.slice(1);
           addLines.push({ line: newLine, code });
           const matched = matchMechanicalRules(code, file.language).filter((m) => {
+            if (skipRule.has(m.id)) return false; // 本次不判的红线不进命中区
             // 跨行已保护则丢弃（只在 hunk 窗口内判定，宁可漏报不误报）
             if (m.id === 'BCR-3' && /\bfinally\b|\.close\s*\(|\.destroy\s*\(/) return false;
             if (m.id === 'CR-7' && /\btry\s*\{|\.catch\s*\(/.test(hunkText) && /\}\s*catch\b/.test(hunkText)) return false;
@@ -1364,7 +1596,35 @@ function buildReviewPacket(payload, opts) {
     }
   }
 
+  // 命中降噪：单条规则 / 单文件各设上限。
+  //
+  // 为什么必须有：命中区此前**没有上限**，只算作「新增行预算的抵扣」。一条误报严重的
+  // 规则（如旧版 CR-1 在 ant-design-pro 上命中率 5.24%）就能把包撑到 1MB / 19 万 token，
+  // 规则本身的判定价值反而被淹没。超限的命中按「每 X 处省略 N 处」折叠，规则总数不变。
+  const { perRule: maxPerRule, perFile: maxPerFile } = resolveHitLimits(opts, config);
+  const ruleSeen = {};
+  let hitsSuppressed = 0;
+  for (const f of fileSections) {
+    const kept = [];
+    let perFileSeen = 0;
+    for (const h of f.hits) {
+      ruleSeen[h.rule] = (ruleSeen[h.rule] || 0) + 1;
+      perFileSeen++;
+      if (ruleSeen[h.rule] > maxPerRule || perFileSeen > maxPerFile) {
+        hitsSuppressed++;
+        continue;
+      }
+      kept.push(h);
+    }
+    f.hits = kept;
+    f.hitsTotal = f.hits.length + (perFileSeen - kept.length);
+  }
+
   // 预算取舍：命中区块先占位，剩余预算按业务价值分给各文件的新增行
+  //
+  // 分批模式下**不做全局折叠**：分批已经把「单次读入的上下文」压到每批 ≤batch_tokens，
+  // 再叠一层全局折叠会让后面的批次只剩空壳（实测 60 文件时第 5~7 批新增行为 0）。
+  // 全局折叠仅用于 --no-packet-split（单文件不分批）这条老路径。
   const hitBlockChars = fileSections.reduce(
     (sum, f) => sum + f.hits.reduce((s, h) => s + h.hint.length + Math.min(h.code.length, 160) + 24, 0),
     0,
@@ -1376,15 +1636,19 @@ function buildReviewPacket(payload, opts) {
     (a, b) => (b.hits.length ? 1 : 0) - (a.hits.length ? 1 : 0) || b.score - a.score,
   );
   const collapsed = [];
-  for (const f of ordered) {
-    // 估算：每行 = 行号前缀(~8) + 代码长度(~平均)
-    const cost = f.add_lines.reduce((s, l) => s + l.code.length + 9, 0);
-    if (cost <= remaining) {
-      remaining -= cost;
-    } else {
-      f.expanded = false;
-      f.add_lines = [];
-      collapsed.push(f);
+  if (splitEnabled) {
+    remaining = Number.POSITIVE_INFINITY;
+  } else {
+    for (const f of ordered) {
+      // 估算：每行 = 行号前缀(~8) + 代码长度(~平均)
+      const cost = f.add_lines.reduce((s, l) => s + l.code.length + 9, 0);
+      if (cost <= remaining) {
+        remaining -= cost;
+      } else {
+        f.expanded = false;
+        f.add_lines = [];
+        collapsed.push(f);
+      }
     }
   }
 
@@ -1392,8 +1656,24 @@ function buildReviewPacket(payload, opts) {
   fileSections.sort((a, b) => (b.expanded - a.expanded) || b.score - a.score);
   for (const f of fileSections) delete f.score;
 
-  // 规则清单：机械表覆盖的 + 需人工判断的
-  const mechanicalIds = [...new Set(MECHANICAL_CRULES.map((r) => r.id))];
+  // 规则清单：机械表覆盖的 + 需人工判断的（都要剔除 excluded_rules）
+  const mechanicalIds = [...new Set(MECHANICAL_CRULES.map((r) => r.id))].filter((id) => !skipRule.has(id));
+
+  // 规则正文随包下发：否则模型必须再 read config/rule-index.md 的对应章节（多一次往返，
+  // 且 rule-index.md 是 6 个技术栈共 268 行的整文件）。这里只给本栈条目。
+  // rule-index.json 缺失（未跑 build-rule-index）时降级为只给 id 清单，不阻断主流程。
+  const ruleEntries = loadRuleEntries(ruleFiles, stack, mechanicalIds, excludedRules);
+
+  // 分批：按文件切成多个批次文件，每批 ≤ packet_batch_tokens。
+  //
+  // 为什么必须分：一次性把 20 个文件 / 4000 行新增塞进一个包，模型要么读不完（上下文爆），
+  // 要么在长文里注意力涣散（漏判后面的文件）。按文件分批后，每批是一个可独立完成的
+  // 评审单元，review-packet.md 退化为索引，成本恒定。
+  const batchTokens = opts.packetBatchTokens || config?.packet_batch_tokens || DEFAULT_BATCH_TOKENS;
+  const batchFiles = config?.packet_batch_files && Number(config.packet_batch_files) > 0
+    ? Number(config.packet_batch_files)
+    : DEFAULT_BATCH_FILES;
+  const batches = splitEnabled ? splitIntoBatches(fileSections, batchTokens * 3.5, batchFiles) : [];
 
   return {
     schema_version: 1,
@@ -1402,14 +1682,26 @@ function buildReviewPacket(payload, opts) {
     range: payload.range,
     stack,
     rule_files: ruleFiles,
+    // 报告头字段：此前只有 changes.json 有，导致模型为了填模板再读一次 388KB 的 JSON
+    report_fields: buildReportFields(payload, fileSections),
+    rule_entries: ruleEntries,
+    // 文档类变更：不评审，只作规划参考（含章节大纲，成本恒定）
+    docs: payload.docs || [],
     stats: {
       files: fileSections.length,
       add_lines: addLineCount,
       add_lines_included: fileSections.reduce((s, f) => s + f.add_lines.length, 0),
       files_collapsed: collapsed.length,
       hits: Object.values(hitStats).reduce((a, b) => a + b, 0),
+      hits_suppressed: hitsSuppressed,
       hits_by_rule: hitStats,
+      hit_limits: { perRule: maxPerRule, perFile: maxPerFile },
       budget_tokens: opts.packetBudgetTokens || 24000,
+      batch_tokens: batchTokens,
+      batches: batches.length,
+      docs: (payload.docs || []).length,
+      excluded_rules: excludedRules,
+      changed_lines_only: config?.review_changed_lines_only !== false,
       dependency_verdict: payload.dependency_change
         ? payload.dependency_change.verdict
         : 'not_applicable',
@@ -1417,14 +1709,133 @@ function buildReviewPacket(payload, opts) {
     dependency_change: payload.dependency_change,
     warnings: payload.warnings,
     files: fileSections,
+    batches,
     mechanical_rule_ids: mechanicalIds,
     // 需要读懂上下文才能判的红线（机械表未覆盖的），由模型自行覆盖
     checklist_hint: CONTEXT_ONLY_HINT,
   };
 }
 
+/**
+ * 把文件切成评审批次：每个批次是一个独立可完成的评审单元。
+ *
+ * 切分规则：
+ *   1. 单个超大文件独占一批（不拆文件内部，行号锚点必须连续可查）
+ *   2. 其余按「命中优先 + 业务价值」顺序装箱，装到 budgetChars 或 maxFilesPerBatch 就开新批
+ *   3. 批次数超过「文件数/2」时按相邻合并，避免 1 文件 1 批的碎批次增加往返
+ */
+function splitIntoBatches(fileSections, budgetChars, maxFilesPerBatch = DEFAULT_BATCH_FILES) {
+  if (fileSections.length <= 1) return fileSections.length ? [fileSections] : [];
+  const cost = (f) => f.hits.reduce((s, h) => s + h.hint.length + Math.min(h.code.length, 160) + 24, 0)
+    + f.add_lines.reduce((s, l) => s + l.code.length + 9, 0);
+
+  const batches = [];
+  let current = [];
+  let currentChars = 0;
+  const flush = () => {
+    if (current.length) batches.push(current);
+    current = [];
+    currentChars = 0;
+  };
+
+  for (const f of fileSections) {
+    const c = cost(f);
+    // 超大文件：独占一批（前后各切一刀），避免它把同伴挤到下一批
+    if (c > budgetChars) {
+      flush();
+      batches.push([f]);
+      continue;
+    }
+    if (current.length && (currentChars + c > budgetChars || current.length >= maxFilesPerBatch)) flush();
+    current.push(f);
+    currentChars += c;
+  }
+  flush();
+
+  // 批次数超过「文件数/2」时说明装箱过碎：按相邻合并压下去
+  const maxBatches = Math.max(1, Math.ceil(fileSections.length / 2));
+  while (batches.length > maxBatches) {
+    const merged = [];
+    for (let i = 0; i < batches.length; i += 2) {
+      merged.push(batches[i].concat(batches[i + 1] || []));
+    }
+    batches.length = 0;
+    batches.push(...merged);
+  }
+  return batches;
+}
+
+/**
+ * 从 config/rule-index.json 取本技术栈的规则条目（id / 标题 / 触发 / 要点）。
+ *
+ * 目的：让评审包自给自足——模型读完 packet 就能开始判，不必再 read rule-index.md。
+ * 缺失索引文件时返回 null，渲染层降级为「只列 id」，不让技能因为没跑过 build 而挂掉。
+ *
+ * excludedRules：本栈要剔除的红线 id（config.excluded_rules）。
+ * 用于「不做类型层校验」这类场景——RCR-12（any / as / ! 非空断言）在不下发后，
+ * 模型既看不到规则也看不到机械命中，等于本次评审不判它。
+ */
+function loadRuleEntries(ruleFiles, stack, mechanicalIds, excludedRules = []) {
+  const indexPath = path.join(SKILL_DIR, 'config', 'rule-index.json');
+  if (!fs.existsSync(indexPath)) return null;
+  try {
+    const index = JSON.parse(fs.readFileSync(indexPath, 'utf8'));
+    const skip = new Set(excludedRules);
+    const entries = [];
+    for (const file of ruleFiles) {
+      for (const e of index.files?.[file] || []) {
+        if (skip.has(e.id)) continue;
+        entries.push({
+          id: e.id,
+          title: e.title,
+          trigger: e.trigger,
+          essence: e.essence,
+          mechanical: mechanicalIds.includes(e.id),
+          file,
+        });
+      }
+    }
+    return { stack, entries, excluded: [...skip] };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 报告头字段：templates/report.md 的 report-header 需要的值全在这里算好。
+ *
+ * 目的同上——模型此前为了填 {{author}}/{{merge_base}}/{{file_changes}} 这些占位符
+ * 必须去读 changes.json（大 PR 388KB）。现在随包给一份现成的。
+ */
+function buildReportFields(payload, fileSections) {
+  const base = payload.compare?.base;
+  const head = payload.compare?.head;
+  const byStatus = { added: 0, modified: 0, deleted: 0, renamed: 0 };
+  for (const f of payload.files) {
+    if (f.status in byStatus) byStatus[f.status]++;
+  }
+  return {
+    generated_at: payload.generated_at,
+    review_type: 'red-line',
+    scope: payload.range,
+    file_count: fileSections.length,
+    change_mode: payload.mode,
+    change_range: payload.range,
+    base_ref: base ? `${base.ref}${base.sha ? ` (${base.sha.slice(0, 8)})` : ''}` : '—',
+    head_ref: head ? `${head.ref}${head.sha ? ` (${head.sha.slice(0, 8)})` : ''}` : '—',
+    merge_base: payload.compare?.merge_base ? payload.compare.merge_base.slice(0, 8) : '—',
+    source_branch: head?.ref || '—',
+    target_branch: base?.ref || '—',
+    author: [...new Set((payload.commits || []).map((c) => c.author).filter(Boolean))].join(', ') || '—',
+    commit_count: (payload.commits || []).length,
+    file_changes: `新增 ${byStatus.added} / 修改 ${byStatus.modified} / 删除 ${byStatus.deleted} / 重命名 ${byStatus.renamed}`,
+    total_additions: payload.stats.additions,
+    total_deletions: payload.stats.deletions,
+  };
+}
+
 /** 渲染 review-packet 为紧凑 markdown（模型直接读这个，不读 changes.json） */
-function renderReviewPacket(packet, outPath) {
+function renderReviewPacket(packet, outPath, batchPaths = []) {
   const out = [];
   const push = (s = '') => out.push(s);
   const st = packet.stats;
@@ -1437,6 +1848,7 @@ function renderReviewPacket(packet, outPath) {
     `- 规模：${st.files} 个可评审文件 / ${st.add_lines} 行新增 / 机械预筛命中 ${st.hits} 处`
     + (st.files_collapsed ? ` / ${st.files_collapsed} 个文件因预算折叠` : ''),
   );
+  if (st.docs) push(`- 文档类变更 ${st.docs} 个：**不作为评审对象**，仅作规划参考（见末尾「文档参考」）`);
   if (st.files_collapsed) {
     push(`- 已展开 ${st.add_lines_included} 行新增（预算 ${st.budget_tokens} tokens）；折叠的文件见末尾「未展开」清单`);
   }
@@ -1449,10 +1861,77 @@ function renderReviewPacket(packet, outPath) {
     );
   }
   push('');
-  push('> 本文件只含**新增行**（带真实行号）+ 机械预筛命中的规则编号。');
-  push('> 复核方式：逐条 hit 判断是否真命中；真命中 → CONFIRMED，需要上下文确认 → PLAUSIBLE。');
-  push(`> ${packet.checklist_hint}`);
+  if (batchPaths.length) {
+    push(`> ⚠ **本文件只是索引**：逐文件新增行已切到 ${batchPaths.length} 个批次文件（每批 ≤${st.batch_tokens} tokens）。`);
+    push('> 评审方式：逐个读完批次文件、每批独立产出 findings（追加到 `.code-review/findings.jsonl`），');
+    push('> 全部批次评审完后运行 `summarize-findings.mjs` 汇总成 report.md。不要试图一次读完所有批次。');
+  } else {
+    push('> 本文件只含**新增行**（带真实行号）+ 机械预筛命中的规则编号。');
+    push(`> 本次变更较小，未分批：${
+      packet.files.length ? `共 ${packet.files.length} 个文件，新增行已内联在下方「逐文件新增行」` : '没有可评审文件'
+    }。`);
+    push('> 复核方式：逐条 hit 判断是否真命中；真命中 → CONFIRMED，需要上下文确认 → PLAUSIBLE。');
+    push('> 产出 finding 后追加到 `.code-review/findings.jsonl`，最后运行 `summarize-findings.mjs` 汇总成报告。');
+    push('> 规则正文、报告头字段、依赖结论都已在下方给出——不要再读 changes.json / rule-index.md。');
+  }
+  // 评审约束：开头就讲清「本次不判什么、只判什么范围」，避免模型读完整包才发现
+  const constraints = [];
+  if (st.excluded_rules && st.excluded_rules.length) {
+    constraints.push(`本次**不判** ${st.excluded_rules.join(', ')}（不做类型层校验，不运行 tsc，任何/as/! 非空断言不作为问题）`);
+  }
+  if (st.changed_lines_only) {
+    constraints.push('只评审**新增行**（`+` 行）：上下文行仅供理解，文件内未变更的代码一律不评审、不报 finding');
+  }
+  if (st.docs) constraints.push('文档类变更只作规划参考，不产出 finding');
+  if (constraints.length) {
+    push('> **本次评审约束**：');
+    for (const c of constraints) push(`> - ${c}`);
+  }
   push('');
+
+  // 批次索引：替代「一次读完整包」
+  if (batchPaths.length) {
+    push(`## 评审批次（${batchPaths.length} 批，逐批读完再下一批）`);
+    push('');
+    push('| 批次 | 文件数 | 新增行 | 命中 | 批次文件 |');
+    push('|------|-------|-------|------|---------|');
+    packet.batches.forEach((filesInBatch, i) => {
+      const rel = relPacketPath(batchPaths[i]);
+      const lines = filesInBatch.reduce((s, f) => s + f.add_lines.length, 0);
+      const hits = filesInBatch.reduce((s, f) => s + f.hits.length, 0);
+      push(`| ${i + 1} | ${filesInBatch.length} | ${lines} | ${hits} | \`${rel}\` |`);
+    });
+    push('');
+    push('**批次内文件**：');
+    packet.batches.forEach((filesInBatch, i) => {
+      push(`- 批次 ${i + 1}（\`${relPacketPath(batchPaths[i])}\`）：${filesInBatch.map((f) => `\`${f.path}\``).join('、')}`);
+    });
+    push('');
+  }
+
+  // 规则清单：替代「再读 rule-index.md」的一次往返
+  if (packet.rule_entries && packet.rule_entries.entries.length) {
+    const all = packet.rule_entries.entries;
+    const ctxOnly = all.filter((e) => !e.mechanical);
+    push(`## 本次规则（${packet.stack} 栈 ${all.length} 条 🔴）`);
+    push('');
+    if (ctxOnly.length) {
+      push(`**需人工判定的红线 ${ctxOnly.length} 条**（机械预筛覆盖不到，扫新增行时逐条过）：`);
+      push('');
+      push(`> ${packet.checklist_hint}`);
+      push('');
+      for (const e of ctxOnly) {
+        push(`- **${e.id}** ${e.title} — ${e.essence}`);
+      }
+      push('');
+      const mechIds = [...new Set(all.filter((e) => e.mechanical).map((e) => e.id))];
+      push(`机械预筛已覆盖 ${mechIds.length} 条：${mechIds.join(', ')}（命中点见下方，无需逐条背规则）`);
+      push('');
+    } else {
+      for (const e of all) push(`- **${e.id}** ${e.title} ｜ 触发：${e.trigger} ｜ ${e.essence}`);
+      push('');
+    }
+  }
 
   if (st.hits) {
     push('## 机械预筛命中一览（先复核这些）');
@@ -1466,6 +1945,11 @@ function renderReviewPacket(packet, outPath) {
       const names = [...new Set(MECHANICAL_CRULES.filter((r) => r.id === id).map((r) => r.name))];
       push(`| **${id}** | ${n} | ${names.join(' / ')} |`);
     }
+    if (st.hits_suppressed) {
+      push('');
+      push(`> 另有 ${st.hits_suppressed} 处命中超出展示上限未列出（单规则 ≤${st.hit_limits.perRule} / 单文件 ≤${st.hit_limits.perFile}）；`
+        + '命中数本身不等于违规数，超限通常意味着该规则在本仓误报较多，按上方数量判断优先级即可。');
+    }
     push('');
   } else {
     push('## 机械预筛命中一览');
@@ -1474,32 +1958,23 @@ function renderReviewPacket(packet, outPath) {
     push('');
   }
 
-  push('## 逐文件新增行');
-  push('');
-  for (const f of packet.files) {
-    const notes = [];
-    if (f.truncated) notes.push('diff 已截断，仅评审已采集部分');
-    push(`### ${f.path}（${f.language}，+${f.additions} / -${f.deletions}）${notes.length ? `　⚠ ${notes.join('；')}` : ''}`);
+  // 不分批时（--no-packet-split 或文件极少）逐文件新增行直接内联在索引里
+  if (!batchPaths.length && packet.files.length) {
+    push('## 逐文件新增行');
     push('');
-    if (f.hits.length) {
-      push(`**预筛命中 ${f.hits.length} 处：**`);
-      push('');
-      for (const h of f.hits) {
-        push(`- \`${f.path}:${h.line}\` **${h.rule}**（${h.name}）— ${h.hint}`);
-        push(`  \`${h.code.length > 160 ? `${h.code.slice(0, 160)}…` : h.code}\``);
-      }
-      push('');
+    for (const f of packet.files) renderFileSection(push, f);
+  }
+
+  // 文档参考（不评审）：只给路径 + 章节大纲，帮模型理解意图，不给它们出 finding
+  if (packet.docs && packet.docs.length) {
+    push('## 文档参考（不评审，只看意图）');
+    push('');
+    push('以下文档类变更**不参与红线评审**（不含可执行逻辑）。章节大纲仅用于理解本次变更意图；不要为它们产出任何 finding。');
+    push('');
+    for (const d of packet.docs) {
+      push(`- \`${d.path}\`（${STATUS_LABEL[d.status] || d.status}，+${d.additions} / -${d.deletions}）`);
+      for (const line of d.outline) push(`  - ${line}`);
     }
-    if (!f.expanded) {
-      push('_（该文件新增行超出预算未展开，如需复核请按需读取该文件对应行）_');
-      push('');
-      continue;
-    }
-    push('```diff');
-    for (const l of f.add_lines) {
-      push(`+${String(l.line).padStart(5)}| ${l.code}`);
-    }
-    push('```');
     push('');
   }
 
@@ -1520,12 +1995,124 @@ function renderReviewPacket(packet, outPath) {
     push('');
   }
 
+  // 报告头字段：直接抄进 templates/report.md 的 report-header，省掉「再读 changes.json」
+  if (packet.report_fields) {
+    push('## 报告头字段（直接填入 report-header）');
+    push('');
+    push('| 占位符 | 值 |');
+    push('|--------|-----|');
+    for (const [k, v] of Object.entries(packet.report_fields)) {
+      push(`| \`{{${k}}}\` | ${v} |`);
+    }
+    push('');
+  }
+
   push('---');
-  push(`完整清单：\`.code-review/changes.json\`　·　评审包：\`${path.relative(GIT_CWD, outPath) || outPath}\``);
+  push(`完整清单：\`.code-review/changes.json\`　·　评审包索引：\`${relPacketPath(outPath)}\``);
+  if (batchPaths.length) {
+    push('findings 汇总：全部批次评完后运行 `node scripts/summarize-findings.mjs`');
+  }
+  return `${out.join('\n')}\n`;
+}
+
+/** 渲染单个文件段（批次文件与不分批的索引共用） */
+function renderFileSection(push, f) {
+  const notes = [];
+  if (f.truncated) notes.push('diff 已截断，仅评审已采集部分');
+  push(`### ${f.path}（${f.language}，+${f.additions} / -${f.deletions}）${notes.length ? `　⚠ ${notes.join('；')}` : ''}`);
+  push('');
+  if (f.hits.length) {
+    const total = f.hitsTotal || f.hits.length;
+    push(`**预筛命中 ${total} 处${total > f.hits.length ? `（已展示 ${f.hits.length} 处，其余超上限未列` : '：'}${
+      total > f.hits.length ? '）' : ''
+    }**`);
+    push('');
+    for (const h of f.hits) {
+      push(`- \`${f.path}:${h.line}\` **${h.rule}**（${h.name}）— ${h.hint}`);
+      push(`  \`${h.code.length > 160 ? `${h.code.slice(0, 160)}…` : h.code}\``);
+    }
+    push('');
+  }
+  if (!f.expanded) {
+    push('_（该文件新增行超出预算未展开，如需复核请按需读取该文件对应行）_');
+    push('');
+    return;
+  }
+  push('```diff');
+  for (const l of f.add_lines) {
+    push(`+${String(l.line).padStart(5)}| ${l.code}`);
+  }
+  push('```');
+  push('');
+}
+
+/**
+ * 渲染单个批次文件：独立可完成的评审单元，自带规则清单尾部。
+ *
+ * 批次文件是「上下文边界」：模型读它、判它、写 findings，然后丢掉，再读下一批。
+ * 这样峰值上下文 ≈ 一批 8k tokens，而不是整个 PR 的 20k+。
+ */
+function renderBatch(packet, filesInBatch, batchNo, totalBatches, relIndexPath) {
+  const out = [];
+  const push = (s = '') => out.push(s);
+  const addLines = filesInBatch.reduce((s, f) => s + f.add_lines.length, 0);
+  const hits = filesInBatch.reduce((s, f) => s + f.hits.length, 0);
+
+  push(`# 评审批次 ${batchNo}/${totalBatches} · ${packet.range}`);
+  push('');
+  push(`- 技术栈：**${packet.stack}**　·　本批 ${filesInBatch.length} 个文件 / ${addLines} 行新增 / 预筛命中 ${hits} 处`);
+  push(`- 规则与报告头：\`${relIndexPath}\`（本批已贴「需人工判定」清单，无需回头翻索引）`);
+  push('');
+  push('> 只评审本批次内的文件。每确认一条 finding **立即**追加一行到 `.code-review/findings.jsonl`：');
+  push('> \`{"file":"<path>","line":<行号>,"rule":"CR-x","verdict":"CONFIRMED|PLAUSIBLE","severity":"red-line","summary":"...","fix":"..."}\`');
+  push(`> 误报不写；本批无问题时也写一行 \`{"batch":${batchNo},"done":true}\` 表示已评完。`);
+  // 约束在每个批次重申（批次是独立单元，模型不该为了确认约束回头翻索引）
+  const batchConstraints = [];
+  if (packet.stats?.excluded_rules?.length) {
+    batchConstraints.push(`本次不判 ${packet.stats.excluded_rules.join(', ')}（不做类型层校验，any/as/! 不报）`);
+  }
+  if (packet.stats?.changed_lines_only) {
+    batchConstraints.push('只报 `+` 新增行上的问题；上下文行与未变更代码不报');
+  }
+  if (batchConstraints.length) push(`> **约束**：${batchConstraints.join('；')}`);
+  push('');
+
+  for (const f of filesInBatch) renderFileSection(push, f);
+
+  // 批次尾部贴「需人工判定」清单：批次是独立单元，不该为它回头翻索引。
+  // 只列 id（判定要点见索引）——17 批的大 PR 若每批都贴 21 条正文，光重复就烧掉 1.3 万 token。
+  if (packet.rule_entries && packet.rule_entries.entries.length) {
+    const ctxOnly = packet.rule_entries.entries.filter((e) => !e.mechanical);
+    if (ctxOnly.length) {
+      push(`## 本批需人工判定的红线（${ctxOnly.length} 条）`);
+      push('');
+      push(`${ctxOnly.map((e) => `**${e.id}** ${e.title}`).join('　·　')}`);
+      push('');
+      push('> 每条判定要点见索引文件 `## 本次规则` 段（已读过则无需重复读）。');
+      push('');
+    }
+  }
+
+  push('---');
+  push(batchNo < totalBatches
+    ? `下一批：\`packets/batch-${String(batchNo + 1).padStart(2, '0')}.md\``
+    : '已是最后一批。全部读完后运行 `node scripts/summarize-findings.mjs` 汇总成报告。');
   return `${out.join('\n')}\n`;
 }
 
 // ─── 渲染 ────────────────────────────────────────────────────────────
+
+/**
+ * 展示用路径：优先相对技能/仓库根的短路径。
+ *
+ * 直接 `path.relative(GIT_CWD, p)` 在 --out 指向 /tmp 时会输出 `../../../../tmp/...`
+ * 这类噪声，模型读到会当成本地相对路径去 read，白跑一次。这里统一兜底。
+ */
+function relPacketPath(p) {
+  const rel = path.relative(GIT_CWD, p);
+  if (rel && !rel.startsWith('..') && !path.isAbsolute(rel)) return rel;
+  return p;
+}
 
 const STATUS_LABEL = {
   added: '新增', modified: '修改', deleted: '删除', renamed: '重命名',
@@ -1546,7 +2133,9 @@ function renderConsole(p, outPath, packetPath = null) {
     push(`基准：${refLabel(p.compare.base)} -> ${refLabel(p.compare.head)}`);
     if (p.compare.merge_base) push(`merge-base：${p.compare.merge_base.slice(0, 8)}`);
   }
-  push(`文件：可评审 ${p.stats.files_reviewable} / 变更 ${p.stats.files_total}　·　+${p.stats.additions} -${p.stats.deletions}　·　diff ${p.stats.diff_lines} 行　·　提交 ${p.stats.commits}`);
+  push(`文件：可评审 ${p.stats.files_reviewable} / 变更 ${p.stats.files_total}`
+    + (p.stats.docs_reference ? `（另有 ${p.stats.docs_reference} 个文档类仅供参考）` : '')
+    + `　·　+${p.stats.additions} -${p.stats.deletions}　·　diff ${p.stats.diff_lines} 行　·　提交 ${p.stats.commits}`);
   push('');
   const width = Math.min(60, Math.max(...p.files.map((f) => f.path.length), 10));
   for (const f of p.files.slice(0, 30)) {
@@ -1561,8 +2150,10 @@ function renderConsole(p, outPath, packetPath = null) {
     for (const w of p.warnings) push(`  ⚠ ${w}`);
   }
   push('');
-  push(`清单已落盘：${path.relative(GIT_CWD, outPath) || outPath}`);
-  if (packetPath) push(`评审包已落盘：${path.relative(GIT_CWD, packetPath) || packetPath}`);
+  push(`清单已落盘：${relPacketPath(outPath)}`);
+  if (packetPath) {
+    push(`评审包已落盘：${relPacketPath(packetPath)}${p.stats.packet_batches ? `（${p.stats.packet_batches} 个批次见同目录 packets/）` : ''}`);
+  }
   push('━'.repeat(50));
   return `${lines.join('\n')}\n`;
 }
@@ -1603,7 +2194,7 @@ function renderMarkdown(p, outPath) {
     lines.push('', '**提示：**');
     for (const w of p.warnings) lines.push(`- ⚠ ${w}`);
   }
-  lines.push('', `完整清单：\`${path.relative(GIT_CWD, outPath) || outPath}\``);
+  lines.push('', `完整清单：\`${relPacketPath(outPath)}\``);
   return `${lines.join('\n')}\n`;
 }
 

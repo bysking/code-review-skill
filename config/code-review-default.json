@@ -72,6 +72,27 @@
   "_comment_packet": "review-packet 快速评审链路：默认开启，只喂新增行 + 机械预筛命中",
   "review_packet": true,
   "packet_budget_tokens": 24000,
+  "_comment_packet_hits": "命中展示上限。单条规则/单个文件超限即折叠，防止一条误报规则把包撑到十几万 token",
+  "packet_max_hits_per_rule": 40,
+  "packet_max_hits_per_file": 30,
+  "_comment_packet_split": "分批评审：逐文件切成 packets/batch-NN.md，每批独立评审、findings 落到 findings.jsonl 后统一汇总。避免一次性把整个 PR 塞进上下文",
+  "packet_split": true,
+  "packet_batch_tokens": 16000,
+  "packet_batch_files": 8,
+  "findings_path": ".code-review/findings.jsonl",
+
+  "_comment_docs": "文档类变更（md/txt/rst…）不参与评审，只作规划参考：不进 max_files、不占 diff 预算，仅抽 doc_outline_lines 条章节标题",
+  "doc_outline_lines": 12,
+
+  "_comment_skip_css": "样式表（.css/.scss/.sass/.less/.styl/.pcss）不评审也不登记。组件文件内的 <style> 段仍随 .vue/.tsx 评审",
+  "skip_style_files": true,
+
+  "_comment_typecheck": "不做类型层校验：不运行 tsc / 类型检查，且类型安全类红线（RCR-12 any / as / ! 非空断言）不再判定。运行时入参校验（BCR-1）不受影响",
+  "skip_type_check": true,
+  "excluded_rules": ["RCR-12"],
+
+  "_comment_changed_only": "只评审变更代码：只判 diff 的 + 行；上下文行仅用于理解，不判；文件内未变更的代码一律不评审、不读取",
+  "review_changed_lines_only": true,
 
   "_comment_review": "评审行为开关",
   "scan_red_line_only": true,
